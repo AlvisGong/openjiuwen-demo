@@ -131,6 +131,83 @@ EventEmitters.emit(ctx, OutputEvent.of(FrontendEventType.SERVICE_LEAD_OUT,
 
 `Delivery.RESPONSE_METADATA` 分支不推前端，而是把整个 `ServiceLeadOut` 写入 `ResponseMetadataAccessor` 的 `serviceLeadOut` 键，供上层（L1）在委派 L2 时读取，即「L2 业务元数据带出」模式。
 
+### 6.1 实测报文样例
+
+下面是 2026-12-03 本机实跑抓到的原始 SSE 帧（L1 `:18219`，会话 `leadout-sample-020`，任务 `cd62bbf1-…`），除换行缩进外未做改动：
+
+```
+event:jsonrpc
+data:{"jsonrpc":"2.0","id":"lo2","result":{"artifactUpdate":{"taskId":"cd62bbf1-026d-4ac6-a68b-6de3659b1da7",
+  "artifact":{"artifactId":"3cdf1896-2120-4…","parts":[{"data":{"type":"custom","index":0,"payload":{
+    "event":"message",
+    "content":"是否继续查询演示酒店？",
+    "data":{
+      "items":[{"interaction":"BUTTON","capabilityId":"cap.hotel",
+                "hint":"是否继续查询演示酒店？","title":"酒店查询与模拟预订"}],
+      "serviceLeadOut":{
+        "token":"38ab2360-f8f0-4a9d-9aae-eb89f2b4d1cb",
+        "displayedText":"是否继续查询演示酒店？",
+        "sourceTask":"v1-todo-1",
+        "reply":"",
+        "expiresAt":1796265788766,
+        "offers":[{"declineResponse":"","sourceTask":"v1-todo-1","hint":"是否继续查询演示酒店？",
+                   "title":"酒店查询与模拟预订","capabilityId":"cap.hotel"}]}},
+    "edp.semanticType":"service_lead_out"}}]},
+  "contextId":"leadout-sample-020"}}}
+```
+
+#### 触发过程
+
+| 请求 | 用户输入 | 结果 |
+|---|---|---|
+| 第 1 轮 | 帮我做一个杭州三日游行程 | `travel-skill` 追问出发日期与人数，状态 `SUBMITTED → WORKING → INPUT_REQUIRED` |
+| 第 2 轮（带 `taskId`） | 出发日期：2026-12-10；出行人数：2 人 | 生成三日行程，`v1-todo-1` 绑定 `cap.trip` 并成功，状态 `WORKING → WORKING → COMPLETED`；计划进入 `COMPLETED` 时带出 `cap.hotel` |
+
+对应的 L1 日志：
+
+```
+[EDP-LEAD-OUT] session=leadout-sample-020 action=filter delivery=FRONTEND resolvedItems=1 acceptedItems=1 resolved={…items=[{capabilityId=cap.hotel, declineChars=0}]} …
+[EDP-LEAD-OUT] session=leadout-sample-020 action=frontend_published items=1 followUpPresent=true snapshot={…}
+```
+
+`action=route_context … items=[]` 那一行出现在本次请求开头，是新一轮请求开始时读取承接上下文的结果，此时还没有带出，所以为空。
+
+#### 字段对照
+
+| 字段 | 实测值 | 来源与说明 |
+|---|---|---|
+| `event` | `message` | 对外事件名，`present()` 第三个入参 |
+| `edp.semanticType` | `service_lead_out` | 对外名与语义名不同，`OutputEvent.toOutputSchema` 自动补上 |
+| `content` | 是否继续查询演示酒店？ | `textProvider.content()` 的结果；实测等于规则里的 `hint` |
+| `items[].capabilityId` | `cap.hotel` | 规则里的 `capability-id` |
+| `items[].title` | 酒店查询与模拟预订 | **不是规则里写的"查询演示酒店"**。`ServiceLeadOutPolicy` 用候选卡名称覆盖了 `title` |
+| `items[].hint` | 是否继续查询演示酒店？ | 规则里的 `hint` |
+| `items[].interaction` | `BUTTON` | 规则里的 `interaction` |
+| `serviceLeadOut.token` | `38ab2360-…` | `followUp.register` 生成的一次性令牌 |
+| `serviceLeadOut.expiresAt` | `1796265788766` | 登记时刻加 `ttl`（5 分钟）的毫秒时间戳 |
+| `serviceLeadOut.sourceTask` | `v1-todo-1` | 触发带出的那个待办 |
+| `serviceLeadOut.displayedText` | 是否继续查询演示酒店？ | 与 `content` 相同 |
+| `serviceLeadOut.reply` | `""` | 用户还没有回应 |
+| `serviceLeadOut.offers[]` | 1 项 | 每项比 `items[]` 多一个 `declineResponse`，实测为空串 |
+
+#### 前端如何使用这些字段
+
+对照 `frontend/index.html` 的 `semantic()`（L417-L436）：
+
+| 前端行为 | 用到的字段 |
+|---|---|
+| 气泡文字 | `payload.content` |
+| 接受按钮的文字 | `items[].title`，所以页面上显示的是"酒店查询与模拟预订" |
+| 找到要展示的那一项 | `items[].capabilityId === 'cap.hotel'` |
+| 到期自动关闭 | `serviceLeadOut.expiresAt`，缺失或已过期则不显示按钮 |
+| "暂不查询"按钮 | 页面写死；因为 `declineResponse` 为空，前端没有可用的拒绝文案 |
+| `token` | 页面不读取。令牌只用于后端的承接校验 |
+
+#### 两点观察
+
+- **同一份负载在响应里出现了 3 次**：第 1 次是上面的事件帧；后两次分别包在随后的一帧 `artifactUpdate` 和一帧 `TASK_STATE_WORKING` 的 `statusUpdate.message` 里。前端靠"已有卡片就先关闭再重建"（`closeOffer()`）避免重复显示。
+- **事件比最终答案先到**。行程正文是在这之后才以 `tool_output` 和文本分片下发的，所以页面在 `COMPLETED` 时把卡片挪到消息末尾（`index.html` L501-L505）。
+
 ## 7. 生命周期与状态
 
 | 状态键 | 持有者 | 内容 |
@@ -178,14 +255,7 @@ edp:
 
 ## 9. 实测报文与日志
 
-`present()` 产出的 payload（节选）：
-
-```json
-{"event":"message","content":"是否继续查询演示酒店？",
- "data":{"items":[{"capabilityId":"cap.hotel","title":"查询演示酒店","hint":"是否继续查询演示酒店？","interaction":"BUTTON"}],
-         "serviceLeadOut":{"token":"...","expiresAt":1796198509495,"sourceTask":"...","displayedText":"...","reply":"","offers":[...]}},
- "edp.semanticType":"service_lead_out"}
-```
+`present()` 产出的 payload 完整实测样例见 6.1 节。要点：`event` 为 `message`，`edp.semanticType` 为 `service_lead_out`，`items[].title` 是候选卡名称"酒店查询与模拟预订"（规则里写的"查询演示酒店"会被覆盖）。
 
 日志标记：
 
